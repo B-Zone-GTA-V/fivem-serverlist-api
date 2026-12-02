@@ -6,6 +6,10 @@ window.SITE_CONFIG = {
   // Snapshot produced by scripts/build-data.js (refreshed by GitHub Actions).
   dataUrl: 'data/servers.json',
 
+  // Fresh copy of the list, republished every ~2 minutes by .github/workflows/live-data.yml
+  // to the `live-data` branch. Loaded first; the snapshot above is the fallback. '' = off.
+  liveDataUrl: 'https://raw.githubusercontent.com/B-Zone-GTA-V/fivem-serverlist-api/live-data/servers.json',
+
   // Load the full server list live from Cfx.re in the browser (like the official site),
   // showing the GitHub Actions snapshot first and as a fallback. false = snapshot only.
   liveList: true,

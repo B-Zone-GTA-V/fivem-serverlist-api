@@ -4,6 +4,7 @@
   const CFG = Object.assign({
     name: 'Masterlist',
     dataUrl: 'data/servers.json',
+    liveDataUrl: '',
     refreshSeconds: 300,
     liveServerApi: 'https://frontend.cfx-services.net/api/servers/single/',
     iconUrl: (id, v) => `https://servers-live.fivem.net/servers/icon/${id}/${v}.png`,
@@ -138,10 +139,35 @@
   }
 
   let isLive = false;
+  async function fetchJson(url, ms = 30000) {
+    const ctrl = new AbortController();
+    const t = setTimeout(() => ctrl.abort(), ms);
+    try {
+      const res = await fetch(url, { cache: 'no-cache', signal: ctrl.signal });
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      const json = await res.json();
+      if (!json || !Array.isArray(json.servers) || !json.servers.length) throw new Error('empty list');
+      return json;
+    } finally { clearTimeout(t); }
+  }
+  // Fresh list published every ~2 min by .github/workflows/live-data.yml (CFG.liveDataUrl),
+  // with the snapshot deployed alongside the site (CFG.dataUrl) as the fallback.
+  async function fetchFreshest() {
+    let fresh = null;
+    if (CFG.liveDataUrl) {
+      // The CDN caches for 5 min; a per-minute key keeps it to at most 1 min.
+      const sep = CFG.liveDataUrl.includes('?') ? '&' : '?';
+      try { fresh = await fetchJson(`${CFG.liveDataUrl}${sep}t=${Math.floor(Date.now() / 60000)}`); } catch { fresh = null; }
+    }
+    const age = (j) => (j && j.updatedAt ? Date.now() - Date.parse(j.updatedAt) : Infinity);
+    if (fresh && age(fresh) < 20 * 60 * 1000) return fresh;
+    // Live file missing or old (workflow paused?) — use whichever copy is newer.
+    let snap = null;
+    try { snap = await fetchJson(CFG.dataUrl); } catch (e) { if (!fresh) throw e; }
+    return age(snap) < age(fresh) ? snap : fresh;
+  }
   async function loadData() {
-    const res = await fetch(CFG.dataUrl, { cache: 'no-cache' });
-    if (!res.ok) throw new Error(`HTTP ${res.status}`);
-    const json = await res.json();
+    const json = await fetchFreshest();
     // Never replace newer live-stream data with an older snapshot.
     if (updatedAt && json.updatedAt && Date.parse(json.updatedAt) <= updatedAt.getTime()) return false;
     hydrate(json);
@@ -154,20 +180,34 @@
   let liveRunning = false;
   // Cfx.re's stream sometimes refuses other websites (CORS). After a failure, wait before
   // trying again (remembered across reloads) so the console isn't flooded with errors.
-  const LIVE_BACKOFF_MS = 15 * 60 * 1000;
+  const LIVE_BACKOFF_MS = 3 * 60 * 1000;
+  const LIVE_RETRIES = [0, 2000, 6000];
   const liveBlockedUntil = () => { try { return +sessionStorage.getItem('liveBlockedUntil') || 0; } catch { return 0; } };
-  function loadLiveList() {
-    if (liveRunning || !CFG.liveList || typeof Worker === 'undefined' || Date.now() < liveBlockedUntil()) return Promise.resolve(false);
+  async function loadLiveList() {
+    if (liveRunning || !CFG.liveList || typeof Worker === 'undefined' || Date.now() < liveBlockedUntil()) return false;
     liveRunning = true;
+    // Cfx.re rejects a share of requests (rate limiting, no CORS headers on the rejection);
+    // a retry a few seconds later usually goes through.
+    for (let i = 0; i < LIVE_RETRIES.length; i++) {
+      if (LIVE_RETRIES[i]) await new Promise((r) => setTimeout(r, LIVE_RETRIES[i]));
+      const ok = await liveAttempt(i === LIVE_RETRIES.length - 1);
+      if (ok) return true;
+    }
+    return false;
+  }
+  function liveAttempt(last) {
     return new Promise((resolve) => {
       let w;
       const finish = (ok) => {
-        liveRunning = false;
+        if (ok || last) liveRunning = false;
         try { w && w.terminate(); } catch { /* ignore */ }
-        try { if (ok) sessionStorage.removeItem('liveBlockedUntil'); else sessionStorage.setItem('liveBlockedUntil', String(Date.now() + LIVE_BACKOFF_MS)); } catch { /* ignore */ }
+        try {
+          if (ok) sessionStorage.removeItem('liveBlockedUntil');
+          else if (last) sessionStorage.setItem('liveBlockedUntil', String(Date.now() + LIVE_BACKOFF_MS));
+        } catch { /* ignore */ }
         resolve(ok);
       };
-      const timer = setTimeout(() => finish(false), 90000);
+      const timer = setTimeout(() => finish(false), 60000);
       try {
         const src = document.querySelector('meta[name="live-worker"]')?.content || 'assets/live-worker.js';
         w = new Worker(src);

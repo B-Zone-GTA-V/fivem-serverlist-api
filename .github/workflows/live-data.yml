@@ -1,0 +1,59 @@
+name: Live player counts
+
+# Republishes the server list (site/data/servers.json format) to the `live-data` branch
+# every ~2 minutes. The site reads it from raw.githubusercontent.com, so player counts no
+# longer depend on GitHub Pages deploys (which lag and only run every 10+ minutes).
+# Statistics history is still recorded by the Pages workflow (main.yml).
+
+on:
+  schedule:
+    - cron: '*/10 * * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+# A new run takes over from the previous one (GitHub's schedule is irregular, so each run
+# keeps going for up to 25 minutes in case the next one is late).
+concurrency:
+  group: live-data
+  cancel-in-progress: true
+
+jobs:
+  refresh:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - run: npm ci
+
+      - name: Publish fresh server list every 2 minutes
+        env:
+          HISTORY: '0'
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
+        run: |
+          OUT="$RUNNER_TEMP/live-data"
+          end=$((SECONDS + 25 * 60))
+          while [ $SECONDS -lt $end ]; do
+            start=$SECONDS
+            if timeout 120 node scripts/build-data.js "$OUT/servers.json"; then
+              ( cd "$OUT" \
+                && rm -rf .git \
+                && git init -q -b live-data \
+                && git add servers.json \
+                && git -c user.name='github-actions[bot]' -c user.email='41898282+github-actions[bot]@users.noreply.github.com' \
+                     commit -q -m "Server list $(date -u +%FT%TZ)" \
+                && git push -q -f "https://x-access-token:${GH_TOKEN}@github.com/${REPO}.git" live-data ) \
+                || echo "::warning::Push failed, retrying next round"
+            else
+              echo "::warning::Could not fetch the server list this round"
+            fi
+            sleep $(( 120 - (SECONDS - start) > 5 ? 120 - (SECONDS - start) : 5 ))
+          done
